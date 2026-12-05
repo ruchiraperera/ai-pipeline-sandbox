@@ -3,7 +3,10 @@
 from fastapi import FastAPI, HTTPException, status
 from pydantic import BaseModel, Field
 
+from app import portfolio
+
 app = FastAPI(title="AI Pipeline Sandbox")
+app.include_router(portfolio.router)
 
 
 class NoteIn(BaseModel):
