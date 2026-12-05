@@ -8,6 +8,7 @@ from app import dividends, portfolio
 app = FastAPI(title="AI Pipeline Sandbox")
 app.include_router(portfolio.router)
 app.include_router(portfolio.holdings_router)
+app.include_router(portfolio.prices_router)
 app.include_router(dividends.router)
 
 
