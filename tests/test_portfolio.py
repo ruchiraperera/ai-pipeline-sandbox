@@ -174,3 +174,105 @@ def test_delete_transaction(client):
 
 def test_delete_missing_transaction_returns_404(client):
     assert client.delete("/transactions/42").status_code == 404
+
+
+def test_holdings_empty(client):
+    resp = client.get("/holdings")
+    assert resp.status_code == 200
+    assert resp.json() == {"holdings": [], "total_invested": "0.00"}
+
+
+def test_holdings_single_buy(client):
+    client.post("/transactions", json=buy())
+    resp = client.get("/holdings")
+    assert resp.status_code == 200
+    assert resp.json() == {
+        "holdings": [
+            {
+                "symbol": "AAPL",
+                "quantity": "10",
+                "average_cost": "150.00",
+                "total_cost": "1500.00",
+            }
+        ],
+        "total_invested": "1500.00",
+    }
+
+
+def test_holdings_multiple_buys_include_fees(client):
+    client.post("/transactions", json=buy(quantity="10", price_per_share="150.00", fees="5.00"))
+    client.post("/transactions", json=buy(quantity="10", price_per_share="160.00", fees="5.00"))
+    body = client.get("/holdings").json()
+    assert body["holdings"] == [
+        {
+            "symbol": "AAPL",
+            "quantity": "20",
+            "average_cost": "155.50",
+            "total_cost": "3110.00",
+        }
+    ]
+    assert body["total_invested"] == "3110.00"
+
+
+def test_holdings_separate_rows_sorted_by_symbol(client):
+    client.post("/transactions", json=buy(symbol="MSFT", quantity="2", price_per_share="300"))
+    client.post("/transactions", json=buy(symbol="AAPL", quantity="1", price_per_share="100"))
+    client.post("/transactions", json=buy(symbol="GOOG", quantity="3", price_per_share="50"))
+    body = client.get("/holdings").json()
+    assert [h["symbol"] for h in body["holdings"]] == ["AAPL", "GOOG", "MSFT"]
+    assert [h["total_cost"] for h in body["holdings"]] == ["100.00", "150.00", "600.00"]
+
+
+def test_holdings_total_invested_sums_rows(client):
+    client.post("/transactions", json=buy(symbol="AAPL", quantity="1", price_per_share="10.10"))
+    client.post(
+        "/transactions",
+        json=buy(symbol="MSFT", quantity="2", price_per_share="20.20", fees="0.99"),
+    )
+    body = client.get("/holdings").json()
+    assert body["total_invested"] == "51.49"
+    total = sum(Decimal(h["total_cost"]) for h in body["holdings"])
+    assert Decimal(body["total_invested"]) == total
+
+
+def test_holdings_symbol_hidden_after_all_transactions_deleted(client):
+    client.post("/transactions", json=buy(symbol="AAPL"))  # id 1
+    client.post("/transactions", json=buy(symbol="MSFT", price_per_share="20"))  # id 2
+    client.post("/transactions", json=buy(symbol="AAPL"))  # id 3
+    client.delete("/transactions/1")
+    client.delete("/transactions/3")
+    body = client.get("/holdings").json()
+    assert [h["symbol"] for h in body["holdings"]] == ["MSFT"]
+    assert body["total_invested"] == "200.00"
+
+
+def test_holdings_average_cost_rounds_half_up(client):
+    # 3 shares costing 10.00 total -> 3.3333... per share
+    client.post("/transactions", json=buy(quantity="3", price_per_share="3.33", fees="0.01"))
+    holding = client.get("/holdings").json()["holdings"][0]
+    assert holding["total_cost"] == "10.00"
+    assert holding["average_cost"] == "3.33"
+    # 8 shares costing 1.00 total -> 0.125 per share, rounds up to 0.13
+    client.post(
+        "/transactions", json=buy(symbol="XYZ", quantity="8", price_per_share="0.12", fees="0.04")
+    )
+    xyz = client.get("/holdings").json()["holdings"][1]
+    assert xyz["total_cost"] == "1.00"
+    assert xyz["average_cost"] == "0.13"
+
+
+def test_holdings_average_cost_not_double_rounded(client):
+    # total cost 0.125 * 2 = 0.25 unrounded; avg from unrounded cost = 0.125 -> 0.13
+    client.post("/transactions", json=buy(quantity="0.5", price_per_share="0.25"))
+    holding = client.get("/holdings").json()["holdings"][0]
+    assert holding["total_cost"] == "0.13"
+    assert holding["average_cost"] == "0.25"
+
+
+def test_holdings_fractional_quantities(client):
+    client.post("/transactions", json=buy(quantity="2.5", price_per_share="100"))
+    client.post("/transactions", json=buy(quantity="2.5", price_per_share="200", fees="1"))
+    holding = client.get("/holdings").json()["holdings"][0]
+    assert Decimal(holding["quantity"]) == Decimal("5")
+    assert holding["total_cost"] == "751.00"
+    assert holding["average_cost"] == "150.20"
