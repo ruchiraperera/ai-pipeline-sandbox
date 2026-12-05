@@ -1,4 +1,4 @@
-"""Share transactions (buys and sells) and realized profit/loss holdings."""
+"""Share transactions (buys and sells), holdings summary and realized profit/loss."""
 
 from collections.abc import Iterable
 from datetime import date
@@ -54,6 +54,26 @@ class Transaction(TransactionIn):
     id: int
 
 
+class Holding(BaseModel):
+    symbol: str
+    quantity: Decimal
+    average_cost: Decimal
+    total_cost: Decimal
+
+    @field_serializer("average_cost", "total_cost")
+    def serialize_money(self, value: Decimal) -> str:
+        return f"{value:.2f}"
+
+
+class HoldingsSummary(BaseModel):
+    holdings: list[Holding]
+    total_invested: Decimal
+
+    @field_serializer("total_invested")
+    def serialize_money(self, value: Decimal) -> str:
+        return f"{value:.2f}"
+
+
 class SymbolRealized(BaseModel):
     symbol: str
     realized_pl: Decimal
@@ -81,9 +101,17 @@ class OversellError(ValueError):
 
 
 def _replay(transactions: Iterable[Transaction]) -> Decimal | None:
+    """Return one symbol's total realized P/L (None if there were no sells)."""
+    return _position(transactions)[2]
+
+
+def _position(
+    transactions: Iterable[Transaction],
+) -> tuple[Decimal, Decimal, Decimal | None]:
     """Replay one symbol's transactions in (trade_date, id) order using average cost.
 
-    Returns the total realized P/L (None if there were no sells), at full precision.
+    Returns (quantity held, remaining cost basis, total realized P/L or None if there
+    were no sells), at full precision.
     Raises OversellError if the quantity held ever drops below zero.
     """
     held = Decimal("0")
@@ -101,7 +129,7 @@ def _replay(transactions: Iterable[Transaction]) -> Decimal | None:
         realized = (realized or Decimal("0")) + proceeds - tx.quantity * average_cost
         held -= tx.quantity
         cost_basis = Decimal("0") if held == 0 else cost_basis - tx.quantity * average_cost
-    return realized
+    return held, cost_basis, realized
 
 
 def _for_symbol(symbol: str) -> list[Transaction]:
@@ -175,3 +203,26 @@ def realized_holdings() -> RealizedSummary:
             rows.append(SymbolRealized(symbol=symbol, realized_pl=realized))
     total = sum((row.realized_pl for row in rows), Decimal("0"))
     return RealizedSummary(symbols=rows, total=total)
+
+
+@holdings_router.get("")
+def get_holdings() -> HoldingsSummary:
+    totals: dict[str, tuple[Decimal, Decimal]] = {}
+    for symbol in {t.symbol for t in _transactions.values()}:
+        quantity, cost, _ = _position(_for_symbol(symbol))
+        totals[symbol] = (quantity, cost)
+    holdings = [
+        Holding(
+            symbol=symbol,
+            quantity=quantity,
+            average_cost=(cost / quantity).quantize(_CENT, rounding=ROUND_HALF_UP),
+            total_cost=cost.quantize(_CENT, rounding=ROUND_HALF_UP),
+        )
+        for symbol, (quantity, cost) in sorted(totals.items())
+        if quantity != 0
+    ]
+    total_invested = sum((h.total_cost for h in holdings), Decimal("0"))
+    return HoldingsSummary(
+        holdings=holdings,
+        total_invested=total_invested.quantize(_CENT, rounding=ROUND_HALF_UP),
+    )
