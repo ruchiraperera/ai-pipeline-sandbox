@@ -30,6 +30,7 @@ def test_create_with_defaults(client):
     assert resp.status_code == 201
     assert resp.json() == {
         "id": 1,
+        "type": "buy",
         "symbol": "AAPL",
         "quantity": "10",
         "price_per_share": "150.00",
@@ -176,6 +177,175 @@ def test_delete_missing_transaction_returns_404(client):
     assert client.delete("/transactions/42").status_code == 404
 
 
+def sell(**overrides):
+    return buy(type="sell", **overrides)
+
+
+def days_ago(days):
+    return (TODAY - timedelta(days=days)).isoformat()
+
+
+def realized(client):
+    resp = client.get("/holdings/realized")
+    assert resp.status_code == 200
+    return resp.json()
+
+
+def test_type_defaults_to_buy_and_is_returned_everywhere(client):
+    assert client.post("/transactions", json=buy()).json()["type"] == "buy"
+    resp = client.post("/transactions", json=sell(quantity="1"))
+    assert resp.status_code == 201
+    assert resp.json()["type"] == "sell"
+    assert client.get("/transactions/2").json()["type"] == "sell"
+    assert [t["type"] for t in client.get("/transactions").json()] == ["sell", "buy"]
+
+
+@pytest.mark.parametrize("tx_type", ["short", "BUY", "", None, 1])
+def test_invalid_type_returns_422(client, tx_type):
+    assert client.post("/transactions", json=buy(type=tx_type)).status_code == 422
+
+
+def test_oversell_returns_409_and_stores_nothing(client):
+    client.post("/transactions", json=buy(quantity="10"))
+    resp = client.post("/transactions", json=sell(quantity="10.5"))
+    assert resp.status_code == 409
+    assert [t["id"] for t in client.get("/transactions").json()] == [1]
+    # The rejected sell did not consume an id.
+    assert client.post("/transactions", json=sell(quantity="1")).json()["id"] == 2
+
+
+def test_sell_exact_quantity_held(client):
+    client.post("/transactions", json=buy(quantity="10"))
+    client.post("/transactions", json=sell(quantity="4"))
+    assert client.post("/transactions", json=sell(quantity="6")).status_code == 201
+    assert client.post("/transactions", json=sell(quantity="0.01")).status_code == 409
+
+
+def test_sell_unknown_symbol_returns_409(client):
+    client.post("/transactions", json=buy(symbol="AAPL"))
+    assert client.post("/transactions", json=sell(symbol="MSFT")).status_code == 409
+    assert client.get("/transactions", params={"symbol": "MSFT"}).json() == []
+
+
+def test_backdated_sell_before_buy_returns_409(client):
+    client.post("/transactions", json=buy(quantity="10", trade_date=days_ago(5)))
+    resp = client.post("/transactions", json=sell(quantity="5", trade_date=days_ago(10)))
+    assert resp.status_code == 409
+    resp = client.post("/transactions", json=sell(quantity="5", trade_date=days_ago(5)))
+    assert resp.status_code == 201
+
+
+def test_backdated_sell_that_breaks_later_sell_returns_409(client):
+    client.post("/transactions", json=buy(quantity="10", trade_date=days_ago(10)))
+    client.post("/transactions", json=sell(quantity="8", trade_date=days_ago(2)))
+    resp = client.post("/transactions", json=sell(quantity="5", trade_date=days_ago(5)))
+    assert resp.status_code == 409
+
+
+def test_realized_empty(client):
+    assert realized(client) == {"symbols": [], "total": "0.00"}
+    client.post("/transactions", json=buy())
+    assert realized(client) == {"symbols": [], "total": "0.00"}
+
+
+def test_realized_average_cost_with_fees(client):
+    client.post("/transactions", json=buy(quantity="10", price_per_share="100", fees="10"))
+    client.post("/transactions", json=sell(quantity="5", price_per_share="120", fees="5"))
+    assert realized(client) == {
+        "symbols": [{"symbol": "AAPL", "realized_pl": "90.00"}],
+        "total": "90.00",
+    }
+
+
+def test_average_cost_kept_after_partial_sell_then_averaged_with_new_buy(client):
+    client.post(
+        "/transactions", json=buy(quantity="10", price_per_share="100", trade_date=days_ago(4))
+    )
+    # Partial sell at cost: avg stays 100, no P/L.
+    client.post(
+        "/transactions", json=sell(quantity="5", price_per_share="100", trade_date=days_ago(3))
+    )
+    # 5 @ 100 remaining + 5 @ 200 -> avg 150.
+    client.post(
+        "/transactions", json=buy(quantity="5", price_per_share="200", trade_date=days_ago(2))
+    )
+    client.post(
+        "/transactions", json=sell(quantity="10", price_per_share="160", trade_date=days_ago(1))
+    )
+    assert realized(client)["symbols"] == [{"symbol": "AAPL", "realized_pl": "100.00"}]
+
+
+def test_realized_full_precision_and_rounding(client):
+    client.post("/transactions", json=buy(quantity="3", price_per_share="10", fees="1"))
+    # avg cost = 31/3; sell 1 @ 20 -> 20 - 10.3333... = 9.666... -> 9.67
+    client.post("/transactions", json=sell(quantity="1", price_per_share="20"))
+    # second sell 1 @ 20 -> another 9.666...; total 19.333... -> 19.33
+    client.post("/transactions", json=sell(quantity="1", price_per_share="20"))
+    assert realized(client) == {
+        "symbols": [{"symbol": "AAPL", "realized_pl": "19.33"}],
+        "total": "19.33",
+    }
+
+
+def test_cost_basis_resets_after_selling_everything(client):
+    client.post(
+        "/transactions", json=buy(quantity="2", price_per_share="100", trade_date=days_ago(4))
+    )
+    client.post(
+        "/transactions", json=sell(quantity="2", price_per_share="100", trade_date=days_ago(3))
+    )
+    client.post(
+        "/transactions", json=buy(quantity="1", price_per_share="50", trade_date=days_ago(2))
+    )
+    client.post(
+        "/transactions", json=sell(quantity="1", price_per_share="60", trade_date=days_ago(1))
+    )
+    assert realized(client)["total"] == "10.00"
+
+
+def test_realized_multiple_symbols_with_loss(client):
+    client.post("/transactions", json=buy(symbol="MSFT", quantity="10", price_per_share="50"))
+    client.post(
+        "/transactions", json=sell(symbol="MSFT", quantity="10", price_per_share="40", fees="2.5")
+    )
+    client.post("/transactions", json=buy(symbol="AAPL", quantity="4", price_per_share="100"))
+    client.post("/transactions", json=sell(symbol="AAPL", quantity="2", price_per_share="130"))
+    client.post("/transactions", json=buy(symbol="TSLA", quantity="1", price_per_share="100"))
+    assert realized(client) == {
+        "symbols": [
+            {"symbol": "AAPL", "realized_pl": "60.00"},
+            {"symbol": "MSFT", "realized_pl": "-102.50"},
+        ],
+        "total": "-42.50",
+    }
+
+
+def test_delete_buy_that_sells_depend_on_returns_409(client):
+    client.post("/transactions", json=buy(quantity="10"))
+    client.post("/transactions", json=buy(quantity="5"))
+    client.post("/transactions", json=sell(quantity="12"))
+    assert client.delete("/transactions/1").status_code == 409
+    assert client.get("/transactions/1").status_code == 200
+    assert client.delete("/transactions/2").status_code == 409
+    assert client.get("/transactions/2").status_code == 200
+
+
+def test_delete_buy_not_needed_by_sells(client):
+    client.post("/transactions", json=buy(quantity="10"))
+    client.post("/transactions", json=buy(quantity="5"))
+    client.post("/transactions", json=sell(quantity="10"))
+    assert client.delete("/transactions/2").status_code == 204
+
+
+def test_delete_sell_returns_204(client):
+    client.post("/transactions", json=buy(quantity="10"))
+    client.post("/transactions", json=sell(quantity="10"))
+    assert client.delete("/transactions/2").status_code == 204
+    assert client.get("/transactions/2").status_code == 404
+    assert client.delete("/transactions/1").status_code == 204
+    assert realized(client) == {"symbols": [], "total": "0.00"}
+
+
 def test_holdings_empty(client):
     resp = client.get("/holdings")
     assert resp.status_code == 200
@@ -276,3 +446,20 @@ def test_holdings_fractional_quantities(client):
     assert Decimal(holding["quantity"]) == Decimal("5")
     assert holding["total_cost"] == "751.00"
     assert holding["average_cost"] == "150.20"
+
+
+def test_holdings_reflect_sells_at_average_cost(client):
+    client.post("/transactions", json=buy(quantity="10", price_per_share="100", fees="10"))
+    client.post("/transactions", json=sell(quantity="4", price_per_share="120", fees="5"))
+    client.post("/transactions", json=buy(symbol="MSFT", quantity="1", price_per_share="50"))
+    client.post("/transactions", json=sell(symbol="MSFT", quantity="1", price_per_share="60"))
+    body = client.get("/holdings").json()
+    assert body["holdings"] == [
+        {
+            "symbol": "AAPL",
+            "quantity": "6",
+            "average_cost": "101.00",
+            "total_cost": "606.00",
+        }
+    ]
+    assert body["total_invested"] == "606.00"
