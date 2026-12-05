@@ -3,6 +3,7 @@ from decimal import Decimal
 
 import pytest
 
+from app.dividends import Dividend, DividendIn
 from app.portfolio import Transaction, TransactionIn
 
 TODAY = date.today()
@@ -179,7 +180,7 @@ def test_delete_missing_transaction_returns_404(client):
 def test_holdings_empty(client):
     resp = client.get("/holdings")
     assert resp.status_code == 200
-    assert resp.json() == {"holdings": [], "total_invested": "0.00"}
+    assert resp.json() == {"holdings": [], "total_invested": "0.00", "total_dividends": "0.00"}
 
 
 def test_holdings_single_buy(client):
@@ -193,9 +194,11 @@ def test_holdings_single_buy(client):
                 "quantity": "10",
                 "average_cost": "150.00",
                 "total_cost": "1500.00",
+                "total_dividends": "0.00",
             }
         ],
         "total_invested": "1500.00",
+        "total_dividends": "0.00",
     }
 
 
@@ -209,6 +212,7 @@ def test_holdings_multiple_buys_include_fees(client):
             "quantity": "20",
             "average_cost": "155.50",
             "total_cost": "3110.00",
+            "total_dividends": "0.00",
         }
     ]
     assert body["total_invested"] == "3110.00"
@@ -276,3 +280,138 @@ def test_holdings_fractional_quantities(client):
     assert Decimal(holding["quantity"]) == Decimal("5")
     assert holding["total_cost"] == "751.00"
     assert holding["average_cost"] == "150.20"
+
+
+def dividend(**overrides):
+    payload = {
+        "symbol": "AAPL",
+        "amount": "12.5",
+        "pay_date": (TODAY - timedelta(days=1)).isoformat(),
+    }
+    payload.update(overrides)
+    return payload
+
+
+def test_dividends_list_starts_empty(client):
+    resp = client.get("/dividends")
+    assert resp.status_code == 200
+    assert resp.json() == []
+
+
+def test_create_dividend_without_note(client):
+    resp = client.post("/dividends", json=dividend())
+    assert resp.status_code == 201
+    assert resp.json() == {
+        "id": 1,
+        "symbol": "AAPL",
+        "amount": "12.50",
+        "pay_date": (TODAY - timedelta(days=1)).isoformat(),
+        "note": None,
+    }
+
+
+def test_create_dividend_with_note_and_lowercase_symbol(client):
+    resp = client.post("/dividends", json=dividend(symbol=" brk.b ", note="Q3 payout"))
+    assert resp.status_code == 201
+    body = resp.json()
+    assert body["symbol"] == "BRK.B"
+    assert body["note"] == "Q3 payout"
+
+
+def test_dividend_amount_rounding_and_formatting(client):
+    assert client.post("/dividends", json=dividend(amount=10)).json()["amount"] == "10.00"
+    assert client.post("/dividends", json=dividend(amount="0.005")).json()["amount"] == "0.01"
+    assert client.post("/dividends", json=dividend(amount="1.234")).json()["amount"] == "1.23"
+
+
+def test_dividend_models_use_decimal():
+    for model in (DividendIn, Dividend):
+        assert model.model_fields["amount"].annotation is Decimal
+    assert isinstance(DividendIn(**dividend()).amount, Decimal)
+
+
+@pytest.mark.parametrize("amount", ["0", 0, "-1", -0.5])
+def test_dividend_non_positive_amount_returns_422(client, amount):
+    assert client.post("/dividends", json=dividend(amount=amount)).status_code == 422
+
+
+def test_dividend_huge_amount_returns_422(client):
+    assert client.post("/dividends", json=dividend(amount="1e40")).status_code == 422
+
+
+@pytest.mark.parametrize("symbol", ["", "   ", "ABCDEFGHIJK", "AA PL", "AAPL$", 123])
+def test_dividend_invalid_symbol_returns_422(client, symbol):
+    assert client.post("/dividends", json=dividend(symbol=symbol)).status_code == 422
+
+
+@pytest.mark.parametrize("field", ["symbol", "amount", "pay_date"])
+def test_dividend_missing_required_field_returns_422(client, field):
+    payload = dividend()
+    del payload[field]
+    assert client.post("/dividends", json=payload).status_code == 422
+
+
+def test_dividend_future_pay_date_returns_422(client):
+    tomorrow = (TODAY + timedelta(days=1)).isoformat()
+    assert client.post("/dividends", json=dividend(pay_date=tomorrow)).status_code == 422
+
+
+def test_dividend_today_pay_date_accepted(client):
+    resp = client.post("/dividends", json=dividend(pay_date=TODAY.isoformat()))
+    assert resp.status_code == 201
+
+
+def test_dividend_note_too_long_returns_422(client):
+    assert client.post("/dividends", json=dividend(note="x" * 501)).status_code == 422
+    assert client.post("/dividends", json=dividend(note="x" * 500)).status_code == 201
+
+
+def test_dividends_sorted_newest_pay_date_first_with_id_tiebreak(client):
+    d = lambda days: (TODAY - timedelta(days=days)).isoformat()  # noqa: E731
+    client.post("/dividends", json=dividend(pay_date=d(10)))  # id 1
+    client.post("/dividends", json=dividend(pay_date=d(1)))  # id 2
+    client.post("/dividends", json=dividend(pay_date=d(5)))  # id 3
+    client.post("/dividends", json=dividend(pay_date=d(1)))  # id 4
+    assert [x["id"] for x in client.get("/dividends").json()] == [4, 2, 3, 1]
+
+
+def test_dividends_filter_by_symbol(client):
+    client.post("/dividends", json=dividend(symbol="AAPL"))
+    client.post("/dividends", json=dividend(symbol="MSFT"))
+    client.post("/dividends", json=dividend(symbol="AAPL"))
+    resp = client.get("/dividends", params={"symbol": "AAPL"})
+    assert [x["id"] for x in resp.json()] == [3, 1]
+    resp = client.get("/dividends", params={"symbol": " msft "})
+    assert [x["id"] for x in resp.json()] == [2]
+    assert client.get("/dividends", params={"symbol": "XYZ"}).json() == []
+
+
+def test_holdings_total_dividends_per_symbol(client):
+    client.post("/transactions", json=buy(symbol="AAPL"))
+    client.post("/transactions", json=buy(symbol="MSFT"))
+    client.post("/dividends", json=dividend(symbol="AAPL", amount="1.10"))
+    client.post("/dividends", json=dividend(symbol="aapl", amount="2.255"))
+    body = client.get("/holdings").json()
+    rows = {h["symbol"]: h["total_dividends"] for h in body["holdings"]}
+    assert rows == {"AAPL": "3.36", "MSFT": "0.00"}
+    assert body["total_dividends"] == "3.36"
+    assert body["total_invested"] == "3000.00"
+
+
+def test_holdings_total_dividends_includes_symbols_without_holding(client):
+    client.post("/transactions", json=buy(symbol="AAPL"))
+    client.post("/dividends", json=dividend(symbol="AAPL", amount="5"))
+    client.post("/dividends", json=dividend(symbol="KO", amount="2.50"))
+    body = client.get("/holdings").json()
+    assert [h["symbol"] for h in body["holdings"]] == ["AAPL"]
+    assert body["holdings"][0]["total_dividends"] == "5.00"
+    assert body["total_dividends"] == "7.50"
+
+
+def test_holdings_dividends_only_portfolio(client):
+    client.post("/dividends", json=dividend(symbol="KO", amount="0.4"))
+    assert client.get("/holdings").json() == {
+        "holdings": [],
+        "total_invested": "0.00",
+        "total_dividends": "0.40",
+    }

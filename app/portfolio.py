@@ -6,6 +6,8 @@ from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from fastapi import APIRouter, HTTPException, status
 from pydantic import BaseModel, Field, field_serializer, field_validator
 
+from app import dividends
+
 router = APIRouter(prefix="/transactions", tags=["portfolio"])
 holdings_router = APIRouter(prefix="/holdings", tags=["portfolio"])
 
@@ -56,8 +58,9 @@ class Holding(BaseModel):
     quantity: Decimal
     average_cost: Decimal
     total_cost: Decimal
+    total_dividends: Decimal
 
-    @field_serializer("average_cost", "total_cost")
+    @field_serializer("average_cost", "total_cost", "total_dividends")
     def serialize_money(self, value: Decimal) -> str:
         return f"{value:.2f}"
 
@@ -65,8 +68,9 @@ class Holding(BaseModel):
 class HoldingsSummary(BaseModel):
     holdings: list[Holding]
     total_invested: Decimal
+    total_dividends: Decimal
 
-    @field_serializer("total_invested")
+    @field_serializer("total_invested", "total_dividends")
     def serialize_money(self, value: Decimal) -> str:
         return f"{value:.2f}"
 
@@ -122,18 +126,24 @@ def get_holdings() -> HoldingsSummary:
             quantity + t.quantity,
             cost + t.quantity * t.price_per_share + t.fees,
         )
+    dividend_totals = dividends.dividends_by_symbol()
     holdings = [
         Holding(
             symbol=symbol,
             quantity=quantity,
             average_cost=(cost / quantity).quantize(_CENT, rounding=ROUND_HALF_UP),
             total_cost=cost.quantize(_CENT, rounding=ROUND_HALF_UP),
+            total_dividends=dividend_totals.get(symbol, Decimal("0")).quantize(
+                _CENT, rounding=ROUND_HALF_UP
+            ),
         )
         for symbol, (quantity, cost) in sorted(totals.items())
         if quantity != 0
     ]
     total_invested = sum((h.total_cost for h in holdings), Decimal("0"))
+    total_dividends = sum(dividend_totals.values(), Decimal("0"))
     return HoldingsSummary(
         holdings=holdings,
         total_invested=total_invested.quantize(_CENT, rounding=ROUND_HALF_UP),
+        total_dividends=total_dividends.quantize(_CENT, rounding=ROUND_HALF_UP),
     )
