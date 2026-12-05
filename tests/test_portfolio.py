@@ -1,0 +1,176 @@
+from datetime import date, timedelta
+from decimal import Decimal
+
+import pytest
+
+from app.portfolio import Transaction, TransactionIn
+
+TODAY = date.today()
+
+
+def buy(**overrides):
+    payload = {
+        "symbol": "AAPL",
+        "quantity": "10",
+        "price_per_share": "150",
+        "trade_date": (TODAY - timedelta(days=1)).isoformat(),
+    }
+    payload.update(overrides)
+    return payload
+
+
+def test_list_starts_empty(client):
+    resp = client.get("/transactions")
+    assert resp.status_code == 200
+    assert resp.json() == []
+
+
+def test_create_with_defaults(client):
+    resp = client.post("/transactions", json=buy())
+    assert resp.status_code == 201
+    assert resp.json() == {
+        "id": 1,
+        "symbol": "AAPL",
+        "quantity": "10",
+        "price_per_share": "150.00",
+        "fees": "0.00",
+        "trade_date": (TODAY - timedelta(days=1)).isoformat(),
+        "note": None,
+    }
+
+
+def test_create_with_all_fields(client):
+    resp = client.post(
+        "/transactions",
+        json=buy(quantity="2.5", price_per_share=12.5, fees="1.2", note="first buy"),
+    )
+    assert resp.status_code == 201
+    body = resp.json()
+    assert body["quantity"] == "2.5"
+    assert body["price_per_share"] == "12.50"
+    assert body["fees"] == "1.20"
+    assert body["note"] == "first buy"
+
+
+def test_money_formatting_and_rounding(client):
+    body = client.post("/transactions", json=buy(price_per_share=10, fees="0.005")).json()
+    assert body["price_per_share"] == "10.00"
+    assert body["fees"] == "0.01"
+    body = client.post("/transactions", json=buy(price_per_share="1.234")).json()
+    assert body["price_per_share"] == "1.23"
+
+
+def test_models_use_decimal():
+    for model in (TransactionIn, Transaction):
+        for name in ("quantity", "price_per_share", "fees"):
+            assert model.model_fields[name].annotation is Decimal
+    tx = TransactionIn(**buy())
+    assert isinstance(tx.quantity, Decimal)
+    assert isinstance(tx.price_per_share, Decimal)
+    assert isinstance(tx.fees, Decimal)
+
+
+def test_lowercase_symbol_is_uppercased(client):
+    resp = client.post("/transactions", json=buy(symbol=" brk.b "))
+    assert resp.status_code == 201
+    assert resp.json()["symbol"] == "BRK.B"
+
+
+@pytest.mark.parametrize("symbol", ["", "   ", "ABCDEFGHIJK", "AA PL", "AAPL$", 123])
+def test_invalid_symbol_returns_422(client, symbol):
+    assert client.post("/transactions", json=buy(symbol=symbol)).status_code == 422
+
+
+def test_ten_char_symbol_accepted(client):
+    resp = client.post("/transactions", json=buy(symbol="ABCDEFGHIJ"))
+    assert resp.status_code == 201
+
+
+@pytest.mark.parametrize("quantity", ["0", "-1", -0.5])
+def test_non_positive_quantity_returns_422(client, quantity):
+    assert client.post("/transactions", json=buy(quantity=quantity)).status_code == 422
+
+
+@pytest.mark.parametrize("price", ["0", "-10"])
+def test_non_positive_price_returns_422(client, price):
+    assert client.post("/transactions", json=buy(price_per_share=price)).status_code == 422
+
+
+def test_negative_fees_returns_422(client):
+    assert client.post("/transactions", json=buy(fees="-0.01")).status_code == 422
+
+
+def test_zero_fees_accepted(client):
+    resp = client.post("/transactions", json=buy(fees=0))
+    assert resp.status_code == 201
+    assert resp.json()["fees"] == "0.00"
+
+
+def test_huge_price_returns_422(client):
+    assert client.post("/transactions", json=buy(price_per_share="1e40")).status_code == 422
+
+
+def test_future_trade_date_returns_422(client):
+    tomorrow = (TODAY + timedelta(days=1)).isoformat()
+    assert client.post("/transactions", json=buy(trade_date=tomorrow)).status_code == 422
+
+
+def test_today_trade_date_accepted(client):
+    resp = client.post("/transactions", json=buy(trade_date=TODAY.isoformat()))
+    assert resp.status_code == 201
+    assert resp.json()["trade_date"] == TODAY.isoformat()
+
+
+def test_missing_trade_date_returns_422(client):
+    payload = buy()
+    del payload["trade_date"]
+    assert client.post("/transactions", json=payload).status_code == 422
+
+
+def test_note_too_long_returns_422(client):
+    assert client.post("/transactions", json=buy(note="x" * 501)).status_code == 422
+
+
+def test_list_sorted_newest_trade_date_first_with_id_tiebreak(client):
+    d = lambda days: (TODAY - timedelta(days=days)).isoformat()  # noqa: E731
+    client.post("/transactions", json=buy(trade_date=d(10)))  # id 1
+    client.post("/transactions", json=buy(trade_date=d(1)))  # id 2
+    client.post("/transactions", json=buy(trade_date=d(5)))  # id 3
+    client.post("/transactions", json=buy(trade_date=d(1)))  # id 4
+    resp = client.get("/transactions")
+    assert resp.status_code == 200
+    assert [t["id"] for t in resp.json()] == [4, 2, 3, 1]
+
+
+def test_list_filter_by_symbol(client):
+    client.post("/transactions", json=buy(symbol="AAPL"))
+    client.post("/transactions", json=buy(symbol="MSFT"))
+    client.post("/transactions", json=buy(symbol="AAPL"))
+    resp = client.get("/transactions", params={"symbol": "AAPL"})
+    assert [t["id"] for t in resp.json()] == [3, 1]
+    resp = client.get("/transactions", params={"symbol": "msft"})
+    assert [t["id"] for t in resp.json()] == [2]
+    assert client.get("/transactions", params={"symbol": "XYZ"}).json() == []
+
+
+def test_get_transaction(client):
+    created = client.post("/transactions", json=buy()).json()
+    resp = client.get("/transactions/1")
+    assert resp.status_code == 200
+    assert resp.json() == created
+
+
+def test_get_missing_transaction_returns_404(client):
+    assert client.get("/transactions/99").status_code == 404
+
+
+def test_delete_transaction(client):
+    client.post("/transactions", json=buy())
+    assert client.delete("/transactions/1").status_code == 204
+    assert client.get("/transactions/1").status_code == 404
+    assert client.get("/transactions").json() == []
+    assert client.delete("/transactions/1").status_code == 404
+
+
+def test_delete_missing_transaction_returns_404(client):
+    assert client.delete("/transactions/42").status_code == 404
