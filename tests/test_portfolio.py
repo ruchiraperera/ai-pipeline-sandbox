@@ -349,7 +349,12 @@ def test_delete_sell_returns_204(client):
 def test_holdings_empty(client):
     resp = client.get("/holdings")
     assert resp.status_code == 200
-    assert resp.json() == {"holdings": [], "total_invested": "0.00"}
+    assert resp.json() == {
+        "holdings": [],
+        "total_invested": "0.00",
+        "total_market_value": "0.00",
+        "total_unrealized_pl": "0.00",
+    }
 
 
 def test_holdings_single_buy(client):
@@ -363,9 +368,15 @@ def test_holdings_single_buy(client):
                 "quantity": "10",
                 "average_cost": "150.00",
                 "total_cost": "1500.00",
+                "current_price": None,
+                "market_value": None,
+                "unrealized_pl": None,
+                "unrealized_pl_percent": None,
             }
         ],
         "total_invested": "1500.00",
+        "total_market_value": "0.00",
+        "total_unrealized_pl": "0.00",
     }
 
 
@@ -379,6 +390,10 @@ def test_holdings_multiple_buys_include_fees(client):
             "quantity": "20",
             "average_cost": "155.50",
             "total_cost": "3110.00",
+            "current_price": None,
+            "market_value": None,
+            "unrealized_pl": None,
+            "unrealized_pl_percent": None,
         }
     ]
     assert body["total_invested"] == "3110.00"
@@ -448,6 +463,147 @@ def test_holdings_fractional_quantities(client):
     assert holding["average_cost"] == "150.20"
 
 
+def test_put_price(client):
+    resp = client.put("/prices/AAPL", json={"price": "155"})
+    assert resp.status_code == 200
+    assert resp.json() == {"symbol": "AAPL", "price": "155.00"}
+
+
+def test_put_price_normalizes_symbol_and_rounds_half_up(client):
+    resp = client.put("/prices/%20brk.b%20", json={"price": "1.005"})
+    assert resp.status_code == 200
+    assert resp.json() == {"symbol": "BRK.B", "price": "1.01"}
+
+
+def test_put_price_for_symbol_without_holdings(client):
+    assert client.put("/prices/XYZ", json={"price": "10"}).status_code == 200
+    body = client.get("/holdings").json()
+    assert body["holdings"] == []
+    assert body["total_market_value"] == "0.00"
+
+
+@pytest.mark.parametrize("payload", [{"price": "0"}, {"price": "-1"}, {"price": "abc"}, {}])
+def test_put_invalid_price_returns_422(client, payload):
+    assert client.put("/prices/AAPL", json=payload).status_code == 422
+
+
+def test_put_huge_price_returns_422(client):
+    assert client.put("/prices/AAPL", json={"price": "1e40"}).status_code == 422
+
+
+@pytest.mark.parametrize("symbol", ["ABCDEFGHIJK", "AAPL$", "AA%20PL", "%20%20"])
+def test_put_price_invalid_symbol_returns_422(client, symbol):
+    assert client.put(f"/prices/{symbol}", json={"price": "10"}).status_code == 422
+
+
+def test_put_price_overwrites(client):
+    client.post("/transactions", json=buy())
+    client.put("/prices/AAPL", json={"price": "155"})
+    resp = client.put("/prices/aapl", json={"price": "170"})
+    assert resp.json() == {"symbol": "AAPL", "price": "170.00"}
+    holding = client.get("/holdings").json()["holdings"][0]
+    assert holding["current_price"] == "170.00"
+
+
+def test_holdings_unpriced_fields_are_null(client):
+    client.post("/transactions", json=buy())
+    resp = client.get("/holdings")
+    assert resp.status_code == 200
+    holding = resp.json()["holdings"][0]
+    for field in ("current_price", "market_value", "unrealized_pl", "unrealized_pl_percent"):
+        assert holding[field] is None
+
+
+def test_holdings_unrealized_gain(client):
+    client.post("/transactions", json=buy())
+    client.put("/prices/AAPL", json={"price": "165"})
+    body = client.get("/holdings").json()
+    holding = body["holdings"][0]
+    assert holding["current_price"] == "165.00"
+    assert holding["market_value"] == "1650.00"
+    assert holding["unrealized_pl"] == "150.00"
+    assert holding["unrealized_pl_percent"] == "10.00"
+    assert body["total_market_value"] == "1650.00"
+    assert body["total_unrealized_pl"] == "150.00"
+
+
+def test_holdings_unrealized_loss(client):
+    client.post("/transactions", json=buy())
+    client.put("/prices/AAPL", json={"price": "135"})
+    holding = client.get("/holdings").json()["holdings"][0]
+    assert holding["market_value"] == "1350.00"
+    assert holding["unrealized_pl"] == "-150.00"
+    assert holding["unrealized_pl_percent"] == "-10.00"
+
+
+def test_holdings_unrealized_pl_includes_fees(client):
+    client.post("/transactions", json=buy(fees="5"))
+    client.put("/prices/AAPL", json={"price": "150"})
+    holding = client.get("/holdings").json()["holdings"][0]
+    assert holding["market_value"] == "1500.00"
+    assert holding["unrealized_pl"] == "-5.00"
+    assert holding["unrealized_pl_percent"] == "-0.33"
+
+
+def test_holdings_percent_rounds_half_up(client):
+    # cost 8.00, price gives pl 0.01 -> 0.125% -> 0.13
+    client.post("/transactions", json=buy(quantity="1", price_per_share="8"))
+    client.put("/prices/AAPL", json={"price": "8.01"})
+    holding = client.get("/holdings").json()["holdings"][0]
+    assert holding["unrealized_pl"] == "0.01"
+    assert holding["unrealized_pl_percent"] == "0.13"
+
+
+def test_holdings_pl_uses_unrounded_cost(client):
+    # unrounded cost 0.125 (shown as 0.13); price 0.25 -> value 0.125, pl 0.00
+    client.post("/transactions", json=buy(quantity="0.5", price_per_share="0.25"))
+    client.put("/prices/AAPL", json={"price": "0.25"})
+    holding = client.get("/holdings").json()["holdings"][0]
+    assert holding["total_cost"] == "0.13"
+    assert holding["market_value"] == "0.13"
+    assert holding["unrealized_pl"] == "0.00"
+    assert holding["unrealized_pl_percent"] == "0.00"
+
+
+def test_holdings_totals_only_sum_priced_holdings(client):
+    client.post("/transactions", json=buy(symbol="AAPL"))
+    client.post("/transactions", json=buy(symbol="MSFT", quantity="2", price_per_share="300"))
+    client.post("/transactions", json=buy(symbol="GOOG", quantity="1", price_per_share="100"))
+    client.put("/prices/AAPL", json={"price": "160"})
+    client.put("/prices/MSFT", json={"price": "250"})
+    body = client.get("/holdings").json()
+    goog = next(h for h in body["holdings"] if h["symbol"] == "GOOG")
+    assert goog["market_value"] is None
+    assert body["total_invested"] == "2200.00"
+    assert body["total_market_value"] == "2100.00"
+    assert body["total_unrealized_pl"] == "0.00"
+
+
+def test_holdings_totals_zero_when_no_prices(client):
+    client.post("/transactions", json=buy())
+    body = client.get("/holdings").json()
+    assert body["total_market_value"] == "0.00"
+    assert body["total_unrealized_pl"] == "0.00"
+
+
+def test_prices_reset_between_tests_part_one(client):
+    client.put("/prices/AAPL", json={"price": "999"})
+
+
+def test_prices_reset_between_tests_part_two(client):
+    client.post("/transactions", json=buy())
+    assert client.get("/holdings").json()["holdings"][0]["current_price"] is None
+
+
+def test_reset_store_clears_prices(client):
+    from app import portfolio
+
+    client.put("/prices/AAPL", json={"price": "10"})
+    assert portfolio._prices
+    portfolio.reset_store()
+    assert portfolio._prices == {}
+
+
 def test_holdings_reflect_sells_at_average_cost(client):
     client.post("/transactions", json=buy(quantity="10", price_per_share="100", fees="10"))
     client.post("/transactions", json=sell(quantity="4", price_per_share="120", fees="5"))
@@ -460,6 +616,23 @@ def test_holdings_reflect_sells_at_average_cost(client):
             "quantity": "6",
             "average_cost": "101.00",
             "total_cost": "606.00",
+            "current_price": None,
+            "market_value": None,
+            "unrealized_pl": None,
+            "unrealized_pl_percent": None,
         }
     ]
     assert body["total_invested"] == "606.00"
+
+
+def test_holdings_unrealized_pl_after_sell_uses_remaining_cost(client):
+    client.post("/transactions", json=buy(quantity="10", price_per_share="100", fees="10"))
+    client.post("/transactions", json=sell(quantity="4", price_per_share="120", fees="5"))
+    client.put("/prices/AAPL", json={"price": "111.10"})
+    body = client.get("/holdings").json()
+    holding = body["holdings"][0]
+    assert holding["market_value"] == "666.60"
+    assert holding["unrealized_pl"] == "60.60"
+    assert holding["unrealized_pl_percent"] == "10.00"
+    assert body["total_market_value"] == "666.60"
+    assert body["total_unrealized_pl"] == "60.60"
