@@ -1,0 +1,11 @@
+# Config read by the Jira -> GitHub AI pipeline.
+test_command: pytest
+lint_command: ruff check . && ruff format --check .
+
+# Changes to these paths force risk:high.
+sensitive_paths:
+  - ".github/**"
+  - ".ai-pipeline.yml"
+  - "pyproject.toml"
+  - "**/auth*"
+  - "**/migrations/**"
