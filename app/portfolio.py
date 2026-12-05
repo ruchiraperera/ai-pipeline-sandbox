@@ -1,4 +1,4 @@
-"""Share purchase transactions: record, list, fetch and delete buys."""
+"""Share purchase transactions: record, list, fetch and delete buys; holdings summary."""
 
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
@@ -7,6 +7,7 @@ from fastapi import APIRouter, HTTPException, status
 from pydantic import BaseModel, Field, field_serializer, field_validator
 
 router = APIRouter(prefix="/transactions", tags=["portfolio"])
+holdings_router = APIRouter(prefix="/holdings", tags=["portfolio"])
 
 _CENT = Decimal("0.01")
 
@@ -50,6 +51,26 @@ class Transaction(TransactionIn):
     id: int
 
 
+class Holding(BaseModel):
+    symbol: str
+    quantity: Decimal
+    average_cost: Decimal
+    total_cost: Decimal
+
+    @field_serializer("average_cost", "total_cost")
+    def serialize_money(self, value: Decimal) -> str:
+        return f"{value:.2f}"
+
+
+class HoldingsSummary(BaseModel):
+    holdings: list[Holding]
+    total_invested: Decimal
+
+    @field_serializer("total_invested")
+    def serialize_money(self, value: Decimal) -> str:
+        return f"{value:.2f}"
+
+
 _transactions: dict[int, Transaction] = {}
 _next_id = 1
 
@@ -90,3 +111,29 @@ def get_transaction(transaction_id: int) -> Transaction:
 def delete_transaction(transaction_id: int) -> None:
     if _transactions.pop(transaction_id, None) is None:
         raise HTTPException(status_code=404, detail="Transaction not found")
+
+
+@holdings_router.get("")
+def get_holdings() -> HoldingsSummary:
+    totals: dict[str, tuple[Decimal, Decimal]] = {}
+    for t in _transactions.values():
+        quantity, cost = totals.get(t.symbol, (Decimal("0"), Decimal("0")))
+        totals[t.symbol] = (
+            quantity + t.quantity,
+            cost + t.quantity * t.price_per_share + t.fees,
+        )
+    holdings = [
+        Holding(
+            symbol=symbol,
+            quantity=quantity,
+            average_cost=(cost / quantity).quantize(_CENT, rounding=ROUND_HALF_UP),
+            total_cost=cost.quantize(_CENT, rounding=ROUND_HALF_UP),
+        )
+        for symbol, (quantity, cost) in sorted(totals.items())
+        if quantity != 0
+    ]
+    total_invested = sum((h.total_cost for h in holdings), Decimal("0"))
+    return HoldingsSummary(
+        holdings=holdings,
+        total_invested=total_invested.quantize(_CENT, rounding=ROUND_HALF_UP),
+    )
