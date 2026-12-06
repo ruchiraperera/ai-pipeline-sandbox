@@ -7,3 +7,6 @@ pip install -e ".[dev]"
 pytest
 uvicorn app.main:app --reload   # optional, needs `pip install uvicorn`
 ```
+
+Portfolio data (transactions and prices) is stored in SQLite at `PORTFOLIO_DB_PATH`
+(default `./data.db`). Tests use a temporary database.

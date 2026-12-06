@@ -1,6 +1,7 @@
 """Share transactions (buys and sells), current prices, holdings summary and profit/loss."""
 
 import re
+import sqlite3
 from collections.abc import Iterable
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
@@ -8,6 +9,8 @@ from typing import Literal
 
 from fastapi import APIRouter, HTTPException, status
 from pydantic import BaseModel, Field, field_serializer, field_validator
+
+from app.db import connect
 
 router = APIRouter(prefix="/transactions", tags=["portfolio"])
 holdings_router = APIRouter(prefix="/holdings", tags=["portfolio"])
@@ -173,75 +176,136 @@ def _position(
     return held, cost_basis, realized
 
 
-def _for_symbol(symbol: str) -> list[Transaction]:
-    return [t for t in _transactions.values() if t.symbol == symbol]
+def _row_to_transaction(row: sqlite3.Row) -> Transaction:
+    return Transaction.model_construct(
+        id=row["id"],
+        type=row["type"],
+        symbol=row["symbol"],
+        quantity=Decimal(row["quantity"]),
+        price_per_share=Decimal(row["price_per_share"]),
+        fees=Decimal(row["fees"]),
+        trade_date=date.fromisoformat(row["trade_date"]),
+        note=row["note"],
+    )
 
 
-_transactions: dict[int, Transaction] = {}
-_prices: dict[str, Decimal] = {}
-_next_id = 1
+def _all_transactions(conn: sqlite3.Connection) -> list[Transaction]:
+    rows = conn.execute("SELECT * FROM transactions ORDER BY id").fetchall()
+    return [_row_to_transaction(row) for row in rows]
+
+
+def _get_transaction(conn: sqlite3.Connection, transaction_id: int) -> Transaction | None:
+    row = conn.execute("SELECT * FROM transactions WHERE id = ?", (transaction_id,)).fetchone()
+    return None if row is None else _row_to_transaction(row)
+
+
+def _for_symbol(conn: sqlite3.Connection, symbol: str) -> list[Transaction]:
+    rows = conn.execute(
+        "SELECT * FROM transactions WHERE symbol = ? ORDER BY id", (symbol,)
+    ).fetchall()
+    return [_row_to_transaction(row) for row in rows]
+
+
+def _insert_transaction(conn: sqlite3.Connection, transaction: TransactionIn) -> Transaction:
+    cursor = conn.execute(
+        "INSERT INTO transactions"
+        " (type, symbol, quantity, price_per_share, fees, trade_date, note)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (
+            transaction.type,
+            transaction.symbol,
+            str(transaction.quantity),
+            str(transaction.price_per_share),
+            str(transaction.fees),
+            transaction.trade_date.isoformat(),
+            transaction.note,
+        ),
+    )
+    return Transaction(id=cursor.lastrowid, **transaction.model_dump())
+
+
+def _delete_transaction(conn: sqlite3.Connection, transaction_id: int) -> None:
+    conn.execute("DELETE FROM transactions WHERE id = ?", (transaction_id,))
+
+
+def _get_price(conn: sqlite3.Connection, symbol: str) -> Decimal | None:
+    row = conn.execute("SELECT price FROM prices WHERE symbol = ?", (symbol,)).fetchone()
+    return None if row is None else Decimal(row["price"])
+
+
+def _set_price(conn: sqlite3.Connection, symbol: str, price: Decimal) -> None:
+    conn.execute(
+        "INSERT INTO prices (symbol, price) VALUES (?, ?)"
+        " ON CONFLICT(symbol) DO UPDATE SET price = excluded.price",
+        (symbol, str(price)),
+    )
 
 
 def reset_store() -> None:
-    """Clear all transactions and prices. Used by tests."""
-    global _next_id
-    _transactions.clear()
-    _prices.clear()
-    _next_id = 1
+    """Delete all transactions and prices and restart ids at 1. Used by tests."""
+    with connect() as conn:
+        conn.execute("DELETE FROM transactions")
+        conn.execute("DELETE FROM prices")
+        conn.execute("DELETE FROM sqlite_sequence WHERE name = 'transactions'")
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
 def create_transaction(transaction: TransactionIn) -> Transaction:
-    global _next_id
-    created = Transaction(id=_next_id, **transaction.model_dump())
-    if created.type == "sell":
-        try:
-            _replay([*_for_symbol(created.symbol), created])
-        except OversellError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-    _transactions[created.id] = created
-    _next_id += 1
+    try:
+        with connect() as conn:
+            created = _insert_transaction(conn, transaction)
+            if created.type == "sell":
+                # Validate inside the same DB transaction; an OversellError rolls back the insert.
+                _replay(_for_symbol(conn, created.symbol))
+    except OversellError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return created
 
 
 @router.get("")
 def list_transactions(symbol: str | None = None) -> list[Transaction]:
-    items = list(_transactions.values())
-    if symbol is not None:
-        wanted = symbol.strip().upper()
-        items = [t for t in items if t.symbol == wanted]
+    with connect() as conn:
+        if symbol is None:
+            items = _all_transactions(conn)
+        else:
+            items = _for_symbol(conn, symbol.strip().upper())
     return sorted(items, key=lambda t: (t.trade_date, t.id), reverse=True)
 
 
 @router.get("/{transaction_id}")
 def get_transaction(transaction_id: int) -> Transaction:
-    if transaction_id not in _transactions:
+    with connect() as conn:
+        existing = _get_transaction(conn, transaction_id)
+    if existing is None:
         raise HTTPException(status_code=404, detail="Transaction not found")
-    return _transactions[transaction_id]
+    return existing
 
 
 @router.delete("/{transaction_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_transaction(transaction_id: int) -> None:
-    existing = _transactions.get(transaction_id)
-    if existing is None:
-        raise HTTPException(status_code=404, detail="Transaction not found")
-    if existing.type == "buy":
-        remaining = [t for t in _for_symbol(existing.symbol) if t.id != transaction_id]
-        try:
-            _replay(remaining)
-        except OversellError as exc:
-            raise HTTPException(
-                status_code=409, detail="Cannot delete a buy that later sells depend on"
-            ) from exc
-    del _transactions[transaction_id]
+    with connect() as conn:
+        existing = _get_transaction(conn, transaction_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail="Transaction not found")
+        if existing.type == "buy":
+            remaining = [t for t in _for_symbol(conn, existing.symbol) if t.id != transaction_id]
+            try:
+                _replay(remaining)
+            except OversellError as exc:
+                raise HTTPException(
+                    status_code=409, detail="Cannot delete a buy that later sells depend on"
+                ) from exc
+        _delete_transaction(conn, transaction_id)
 
 
 @holdings_router.get("/realized")
 def realized_holdings() -> RealizedSummary:
-    symbols = sorted({t.symbol for t in _transactions.values()})
+    with connect() as conn:
+        transactions = _all_transactions(conn)
+    symbols = sorted({t.symbol for t in transactions})
     rows: list[SymbolRealized] = []
     for symbol in symbols:
-        realized = _replay(_for_symbol(symbol))
+        realized = _replay(t for t in transactions if t.symbol == symbol)
         if realized is not None:
             rows.append(SymbolRealized(symbol=symbol, realized_pl=realized))
     total = sum((row.realized_pl for row in rows), Decimal("0"))
@@ -256,18 +320,18 @@ def set_price(symbol: str, body: PriceIn) -> Price:
             status_code=422,
             detail="symbol must be 1-10 characters of A-Z, 0-9, '.' or '-'",
         )
-    _prices[normalized] = body.price
+    with connect() as conn:
+        _set_price(conn, normalized, body.price)
     return Price(symbol=normalized, price=body.price)
 
 
-def _build_holding(symbol: str, quantity: Decimal, cost: Decimal) -> Holding:
+def _build_holding(symbol: str, quantity: Decimal, cost: Decimal, price: Decimal | None) -> Holding:
     holding = Holding(
         symbol=symbol,
         quantity=quantity,
         average_cost=_round_money(cost / quantity),
         total_cost=_round_money(cost),
     )
-    price = _prices.get(symbol)
     if price is not None:
         market_value = quantity * price
         unrealized_pl = market_value - cost
@@ -280,12 +344,15 @@ def _build_holding(symbol: str, quantity: Decimal, cost: Decimal) -> Holding:
 
 @holdings_router.get("")
 def get_holdings() -> HoldingsSummary:
+    with connect() as conn:
+        transactions = _all_transactions(conn)
+        prices = {symbol: _get_price(conn, symbol) for symbol in {t.symbol for t in transactions}}
     totals: dict[str, tuple[Decimal, Decimal]] = {}
-    for symbol in {t.symbol for t in _transactions.values()}:
-        quantity, cost, _ = _position(_for_symbol(symbol))
+    for symbol in {t.symbol for t in transactions}:
+        quantity, cost, _ = _position(t for t in transactions if t.symbol == symbol)
         totals[symbol] = (quantity, cost)
     holdings = [
-        _build_holding(symbol, quantity, cost)
+        _build_holding(symbol, quantity, cost, prices.get(symbol))
         for symbol, (quantity, cost) in sorted(totals.items())
         if quantity != 0
     ]
