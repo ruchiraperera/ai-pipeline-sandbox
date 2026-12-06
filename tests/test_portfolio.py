@@ -599,9 +599,11 @@ def test_reset_store_clears_prices(client):
     from app import portfolio
 
     client.put("/prices/AAPL", json={"price": "10"})
-    assert portfolio._prices
+    with portfolio.connect() as conn:
+        assert portfolio._get_price(conn, "AAPL") == Decimal("10.00")
     portfolio.reset_store()
-    assert portfolio._prices == {}
+    with portfolio.connect() as conn:
+        assert portfolio._get_price(conn, "AAPL") is None
 
 
 def test_holdings_reflect_sells_at_average_cost(client):
