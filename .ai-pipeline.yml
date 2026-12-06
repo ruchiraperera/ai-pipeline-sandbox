@@ -1,5 +1,9 @@
 # Config read by the Jira -> GitHub AI pipeline.
 test_command: pytest
+
+# Playwright e2e tests (tests/e2e) capture screenshots with the `evidence` fixture; the
+# pipeline publishes them in the PR description, one per acceptance criterion.
+evidence: true
 lint_command: ruff check . && ruff format --check .
 
 # Changes to these paths force risk:high.

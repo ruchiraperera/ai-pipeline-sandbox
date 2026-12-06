@@ -50,7 +50,14 @@ def test_holdings_table(page, live_server, evidence):
         ["AAPL", "10", "150.00", "170.00", "1700.00", "200.00"]
     )
     expect(row(page, "MSFT").locator("td")).to_have_text(["MSFT", "5", "300.00", "—", "—", "—"])
-    evidence("holdings-table")
+    evidence.page(
+        page,
+        (
+            "Opening / shows a holdings table with columns for symbol, quantity, average "
+            "cost, current price, market value and unrealized P/L, and one row per position "
+            "from GET /holdings."
+        ),
+    )
 
 
 def test_totals(page, live_server, evidence):
@@ -61,14 +68,26 @@ def test_totals(page, live_server, evidence):
     expect(page.locator("#total-invested")).to_have_text("3000.00")
     expect(page.locator("#total-market-value")).to_have_text("1400.00")
     expect(page.locator("#total-unrealized-pl")).to_have_text("-100.00")
-    evidence("totals")
+    evidence.page(
+        page,
+        (
+            "The page shows total invested, total market value and total unrealized P/L, "
+            "taken from GET /holdings."
+        ),
+    )
 
 
 def test_empty_state(page, live_server, evidence):
     page.goto(live_server)
     expect(page.locator("#holdings-empty")).to_be_visible()
     expect(page.locator("#holdings-table")).to_be_hidden()
-    evidence("empty-state")
+    evidence.page(
+        page,
+        (
+            "With no transactions, the page shows an empty-state message and no holdings "
+            "table, or a hidden one."
+        ),
+    )
 
 
 def test_record_trade_updates_without_reload(page, live_server, evidence):
@@ -85,7 +104,14 @@ def test_record_trade_updates_without_reload(page, live_server, evidence):
     expect(row(page, "AAPL").locator("td").nth(2)).to_have_text("150.50")
     expect(page.locator("#total-invested")).to_have_text("1505.00")
     assert page.evaluate("window.__noReload") is True
-    evidence("record-trade")
+    evidence.page(
+        page,
+        (
+            "A record-trade form with type (buy/sell), symbol, quantity, price, fees and date"
+            " posts to POST /transactions. On success the holdings table, totals and realized"
+            " P/L refresh without a full page reload."
+        ),
+    )
 
 
 def test_invalid_trade_shows_error(page, live_server, evidence):
@@ -102,7 +128,13 @@ def test_invalid_trade_shows_error(page, live_server, evidence):
     expect(page.locator("#message")).to_have_class("message")
     expect(row(page, "AAPL").locator("td").nth(1)).to_have_text("10")
     expect(page.locator("#holdings-body tr")).to_have_count(1)
-    evidence("invalid-trade-error")
+    evidence.page(
+        page,
+        (
+            "An invalid trade, such as selling more shares than are held (409), shows the "
+            "API's error detail text on the page, and the holdings table is unchanged."
+        ),
+    )
 
 
 def test_set_price_updates_values(page, live_server, evidence):
@@ -117,7 +149,14 @@ def test_set_price_updates_values(page, live_server, evidence):
     expect(cells.nth(4)).to_have_text("1755.00")
     expect(cells.nth(5)).to_have_text("255.00")
     expect(page.locator("#total-market-value")).to_have_text("1755.00")
-    evidence("set-price")
+    evidence.page(
+        page,
+        (
+            "A set-price control for a symbol calls PUT /prices/{symbol}. Afterwards that "
+            "symbol's current price, market value and unrealized P/L update on the page "
+            "without a reload."
+        ),
+    )
 
 
 def test_realized_pl(page, live_server, evidence):
@@ -134,7 +173,10 @@ def test_realized_pl(page, live_server, evidence):
         ["MSFT", "-50.00"]
     )
     expect(page.locator("#realized-total")).to_have_text("50.00")
-    evidence("realized-pl")
+    evidence.page(
+        page,
+        "The page shows realized P/L per symbol and in total, from GET /holdings/realized.",
+    )
 
 
 def test_profit_green_loss_red_two_decimals(page, live_server, evidence):
@@ -152,4 +194,10 @@ def test_profit_green_loss_red_two_decimals(page, live_server, evidence):
     assert profit.evaluate("el => getComputedStyle(el).color") == "rgb(46, 125, 50)"
     assert loss.evaluate("el => getComputedStyle(el).color") == "rgb(198, 40, 40)"
     expect(page.locator("#total-unrealized-pl")).to_have_class("profit")
-    evidence("profit-loss-colors")
+    evidence.page(
+        page,
+        (
+            "Money values are shown with exactly 2 decimals. Positive P/L values are styled "
+            "green and negative ones red, using CSS classes such as .profit and .loss."
+        ),
+    )
