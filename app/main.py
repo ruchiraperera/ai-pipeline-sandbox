@@ -24,6 +24,16 @@ def index() -> FileResponse:
     return FileResponse(STATIC_DIR / "index.html")
 
 
+class HealthStatus(BaseModel):
+    status: str
+
+
+@app.get("/health")
+def health() -> HealthStatus:
+    """Liveness check for monitoring. Deliberately does not touch the database."""
+    return HealthStatus(status="ok")
+
+
 class NoteIn(BaseModel):
     title: str = Field(min_length=1, max_length=200)
     body: str = ""
