@@ -94,6 +94,7 @@ class Holding(BaseModel):
     market_value: Decimal | None = None
     unrealized_pl: Decimal | None = None
     unrealized_pl_percent: Decimal | None = None
+    total_dividends: Decimal = Decimal("0")
 
     @field_serializer(
         "average_cost",
@@ -102,6 +103,7 @@ class Holding(BaseModel):
         "market_value",
         "unrealized_pl",
         "unrealized_pl_percent",
+        "total_dividends",
     )
     def serialize_money(self, value: Decimal | None) -> str | None:
         return None if value is None else f"{value:.2f}"
@@ -112,8 +114,11 @@ class HoldingsSummary(BaseModel):
     total_invested: Decimal
     total_market_value: Decimal
     total_unrealized_pl: Decimal
+    total_dividends: Decimal = Decimal("0")
 
-    @field_serializer("total_invested", "total_market_value", "total_unrealized_pl")
+    @field_serializer(
+        "total_invested", "total_market_value", "total_unrealized_pl", "total_dividends"
+    )
     def serialize_money(self, value: Decimal) -> str:
         return f"{value:.2f}"
 
@@ -242,11 +247,12 @@ def _set_price(conn: sqlite3.Connection, symbol: str, price: Decimal) -> None:
 
 
 def reset_store() -> None:
-    """Delete all transactions and prices and restart ids at 1. Used by tests."""
+    """Delete all transactions, prices and dividends and restart ids at 1. Used by tests."""
     with connect() as conn:
         conn.execute("DELETE FROM transactions")
         conn.execute("DELETE FROM prices")
-        conn.execute("DELETE FROM sqlite_sequence WHERE name = 'transactions'")
+        conn.execute("DELETE FROM dividends")
+        conn.execute("DELETE FROM sqlite_sequence WHERE name IN ('transactions', 'dividends')")
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
@@ -347,6 +353,14 @@ def get_holdings() -> HoldingsSummary:
     with connect() as conn:
         transactions = _all_transactions(conn)
         prices = {symbol: _get_price(conn, symbol) for symbol in {t.symbol for t in transactions}}
+        dividend_rows = conn.execute("SELECT symbol, amount FROM dividends").fetchall()
+    zero = Decimal("0")
+    dividends_by_symbol: dict[str, Decimal] = {}
+    for row in dividend_rows:
+        dividends_by_symbol[row["symbol"]] = dividends_by_symbol.get(row["symbol"], zero) + Decimal(
+            row["amount"]
+        )
+    total_dividends = sum(dividends_by_symbol.values(), zero)
     totals: dict[str, tuple[Decimal, Decimal]] = {}
     for symbol in {t.symbol for t in transactions}:
         quantity, cost, _ = _position(t for t in transactions if t.symbol == symbol)
@@ -356,7 +370,8 @@ def get_holdings() -> HoldingsSummary:
         for symbol, (quantity, cost) in sorted(totals.items())
         if quantity != 0
     ]
-    zero = Decimal("0")
+    for holding in holdings:
+        holding.total_dividends = _round_money(dividends_by_symbol.get(holding.symbol, zero))
     total_invested = sum((h.total_cost for h in holdings), zero)
     total_market_value = sum((h.market_value for h in holdings if h.market_value is not None), zero)
     total_unrealized_pl = sum(
@@ -367,4 +382,5 @@ def get_holdings() -> HoldingsSummary:
         total_invested=_round_money(total_invested),
         total_market_value=_round_money(total_market_value),
         total_unrealized_pl=_round_money(total_unrealized_pl),
+        total_dividends=_round_money(total_dividends),
     )

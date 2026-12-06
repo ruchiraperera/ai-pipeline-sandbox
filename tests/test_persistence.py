@@ -147,3 +147,45 @@ def test_data_survives_app_restart(client):
 def test_tests_do_not_touch_default_database():
     assert Path(db.db_path()).resolve() != (REPO_ROOT / "data.db").resolve()
     assert not (REPO_ROOT / "data.db").exists()
+
+
+def test_dividend_is_stored_in_dividends_table(client):
+    created = client.post(
+        "/dividends",
+        json={
+            "symbol": "aapl",
+            "amount": "1.005",
+            "pay_date": date.today().isoformat(),
+            "note": "q",
+        },
+    ).json()
+    with sqlite3.connect(db.db_path()) as conn:
+        row = conn.execute("SELECT id, symbol, amount, pay_date, note FROM dividends").fetchone()
+    assert row == (created["id"], "AAPL", "1.01", date.today().isoformat(), "q")
+
+
+DIVIDEND_RESTART_SCRIPT = """
+import json
+from fastapi.testclient import TestClient
+from app.main import app
+c = TestClient(app)
+print(json.dumps({"dividends": c.get("/dividends").json(),
+                  "holdings": c.get("/holdings").json()}))
+"""
+
+
+def test_dividends_survive_app_restart(client):
+    created = client.post(
+        "/dividends", json={"symbol": "KO", "amount": "2.25", "pay_date": date.today().isoformat()}
+    ).json()
+    result = subprocess.run(
+        [sys.executable, "-c", DIVIDEND_RESTART_SCRIPT],
+        cwd=REPO_ROOT,
+        env={**os.environ, "PORTFOLIO_DB_PATH": db.db_path()},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    body = json.loads(result.stdout)
+    assert body["dividends"] == [created]
+    assert body["holdings"]["total_dividends"] == "2.25"
