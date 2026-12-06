@@ -1,0 +1,67 @@
+body {
+  font-family: system-ui, sans-serif;
+  margin: 2rem auto;
+  max-width: 960px;
+  padding: 0 1rem;
+  color: #222;
+}
+
+table {
+  border-collapse: collapse;
+  width: 100%;
+}
+
+th,
+td {
+  border-bottom: 1px solid #ddd;
+  padding: 0.4rem 0.6rem;
+  text-align: right;
+}
+
+th:first-child,
+td:first-child {
+  text-align: left;
+}
+
+.totals {
+  display: flex;
+  gap: 2rem;
+  margin: 1.5rem 0;
+}
+
+.forms {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2rem;
+}
+
+form label {
+  display: block;
+  margin: 0.3rem 0;
+}
+
+.message {
+  background: #fdecea;
+  border: 1px solid #c62828;
+  color: #c62828;
+  padding: 0.5rem 0.8rem;
+}
+
+.message.ok {
+  background: #e8f5e9;
+  border-color: #2e7d32;
+  color: #2e7d32;
+}
+
+.empty {
+  color: #666;
+  font-style: italic;
+}
+
+.profit {
+  color: #2e7d32;
+}
+
+.loss {
+  color: #c62828;
+}

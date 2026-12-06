@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Portfolio</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <h1>Portfolio</h1>
+  <p id="message" class="message" role="alert" hidden></p>
+
+  <section>
+    <h2>Holdings</h2>
+    <p id="holdings-empty" class="empty" hidden>No holdings yet. Record a trade to get started.</p>
+    <table id="holdings-table" hidden>
+      <thead>
+        <tr>
+          <th>Symbol</th><th>Quantity</th><th>Average cost</th><th>Current price</th>
+          <th>Market value</th><th>Unrealized P/L</th>
+        </tr>
+      </thead>
+      <tbody id="holdings-body"></tbody>
+    </table>
+  </section>
+
+  <section id="totals" class="totals">
+    <div>Total invested <strong id="total-invested">0.00</strong></div>
+    <div>Total market value <strong id="total-market-value">0.00</strong></div>
+    <div>Total unrealized P/L <strong id="total-unrealized-pl">0.00</strong></div>
+  </section>
+
+  <section>
+    <h2>Realized P/L</h2>
+    <p id="realized-empty" class="empty" hidden>No sells yet.</p>
+    <table id="realized-table" hidden>
+      <thead><tr><th>Symbol</th><th>Realized P/L</th></tr></thead>
+      <tbody id="realized-body"></tbody>
+    </table>
+    <div>Total realized P/L <strong id="realized-total">0.00</strong></div>
+  </section>
+
+  <div class="forms">
+    <form id="trade-form">
+      <h2>Record trade</h2>
+      <label>Type
+        <select name="type" id="trade-type">
+          <option value="buy">Buy</option>
+          <option value="sell">Sell</option>
+        </select>
+      </label>
+      <label>Symbol <input name="symbol" id="trade-symbol" required></label>
+      <label>Quantity <input name="quantity" id="trade-quantity" required></label>
+      <label>Price <input name="price_per_share" id="trade-price" required></label>
+      <label>Fees <input name="fees" id="trade-fees" value="0"></label>
+      <label>Date <input name="trade_date" id="trade-date" type="date" required></label>
+      <button type="submit">Record trade</button>
+    </form>
+
+    <form id="price-form">
+      <h2>Set current price</h2>
+      <label>Symbol <input name="symbol" id="price-symbol" required></label>
+      <label>Price <input name="price" id="price-value" required></label>
+      <button type="submit">Set price</button>
+    </form>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
