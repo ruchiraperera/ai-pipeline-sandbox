@@ -22,6 +22,13 @@ CREATE TABLE IF NOT EXISTS prices (
     symbol TEXT PRIMARY KEY,
     price TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS dividends (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    symbol TEXT NOT NULL,
+    amount TEXT NOT NULL,
+    pay_date TEXT NOT NULL,
+    note TEXT
+);
 """
 
 

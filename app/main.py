@@ -7,12 +7,13 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from app import portfolio
+from app import dividends, portfolio
 
 app = FastAPI(title="AI Pipeline Sandbox")
 app.include_router(portfolio.router)
 app.include_router(portfolio.holdings_router)
 app.include_router(portfolio.prices_router)
+app.include_router(dividends.router)
 
 STATIC_DIR = Path(__file__).parent / "static"
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
